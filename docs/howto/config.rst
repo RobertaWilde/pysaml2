@@ -217,6 +217,42 @@ Since *to* in most cases is the inverse of the *fro* file, the
 software allows you only to specify one of them, and it will
 automatically create the other.
 
+Duplicate attribute names and type conflicts
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+An assertion can contain several ``<Attribute>`` elements that map to the
+same local name: a repeated name, names that differ only by case
+(``uid`` versus ``UID``), different name formats/maps converging on one
+local name, or values of different kinds (plain text versus a structured
+extension such as a ``NameID`` element).  The converter groups these
+occurrences by their case-folded local name and applies a total,
+deterministic type precedence: non-empty scalar strings win, followed by
+other scalars, structured extension values, nested lists and finally
+empty/null values.  Every attribute gets exactly one adjudication
+conclusion; the complete collected value list and the losing values are
+retained in the table with their source IdP and wire attribute name.
+
+The merge result is a table with one row per attribute and the columns
+*attribute name*, *value list*, *source IdP* and *adjudication result*::
+
+    from saml2.attribute_converter import to_local_with_table
+
+    ava, table = to_local_with_table(
+        attribute_converters, attribute_statement, source_idp=idp_entity_id
+    )
+    for row in table.rows:
+        print(row.name, row.values, row.source_idp, row.decision)
+        print("resolved for local-user mapping:", row.resolved_values)
+
+The returned ``ava`` is the same ``{local name: [values]}`` mapping that
+:func:`saml2.attribute_converter.to_local` returns, but its lists hold the
+adjudicated winning values, so a local-user mapper cannot select an empty
+string or a structured extension value by accident.  When a response is
+processed, ``AuthnResponse.attribute_merge_table`` exposes the same table
+and each row is annotated with the issuing IdP entity id.  The standalone
+building blocks (``AttributeMergeTable``, ``AttributeMergeRow``,
+``Verdict``, ``classify_value``) live in :mod:`saml2.attribute_merge`.
+
 contact_person
 ^^^^^^^^^^^^^^
 

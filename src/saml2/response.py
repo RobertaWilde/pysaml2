@@ -11,7 +11,8 @@ from saml2 import samlp
 from saml2 import time_util
 from saml2 import xmldsig as ds
 from saml2 import xmlenc as xenc
-from saml2.attribute_converter import to_local
+from saml2.attribute_converter import to_local_with_table
+from saml2.attribute_merge import AttributeMergeTable
 from saml2.s_utils import RequestVersionTooHigh
 from saml2.s_utils import RequestVersionTooLow
 from saml2.saml import SCM_BEARER
@@ -512,6 +513,9 @@ class AuthnResponse(StatusResponse):
         self.require_response_signature = want_response_signed
         self.test = test
         self.allow_unknown_attributes = allow_unknown_attributes
+        # Attribute name/value merge table with per-name adjudication and
+        # source-IdP provenance; populated by read_attribute_statement().
+        self.attribute_merge_table = AttributeMergeTable()
         #
         try:
             self.extension_schema = kwargs["extension_schema"]
@@ -551,6 +555,7 @@ class AuthnResponse(StatusResponse):
         self.came_from = None
         self.ava = None
         self.assertion = None
+        self.attribute_merge_table = AttributeMergeTable()
 
     def authn_statement_ok(self, optional=False):
         n_authn_statements = len(self.assertion.authn_statement)
@@ -646,17 +651,44 @@ class AuthnResponse(StatusResponse):
                 attrlist = enc_attr.extensions_as_elements("Attribute", saml)
                 attribute_statement.attribute.extend(attrlist)
 
-    def read_attribute_statement(self, attr_statem):
+    def read_attribute_statement(self, attr_statem, merge_table=None):
         logger.debug("Attribute Statement: %s", attr_statem)
         # for aconv in self.attribute_converters:
         #    logger.debug("Converts name format: %s", aconv.name_format)
 
         self.decrypt_attributes(attr_statem)
-        return to_local(self.attribute_converters, attr_statem, self.allow_unknown_attributes)
+        source_idp = self._attribute_source_idp()
+        ava, statement_table = to_local_with_table(
+            self.attribute_converters,
+            attr_statem,
+            self.allow_unknown_attributes,
+            source_idp,
+        )
+        # Record into the table owned by the current get_identity() run, or
+        # into the response-level table for standalone callers.
+        target = merge_table if merge_table is not None else self.attribute_merge_table
+        target.extend(statement_table)
+        return ava
+
+    def _attribute_source_idp(self):
+        """Return the issuing IdP entity id used for conflict provenance."""
+        try:
+            issuer = self.issuer()
+        except Exception:  # pragma: no cover - defensive against partial loads
+            logger.debug("Unable to determine response issuer for merge table", exc_info=True)
+            return None
+        return issuer or None
 
     def get_identity(self):
         """The assertion can contain zero or more attributeStatements"""
         ava = {}
+        # Rebuild the provenance/adjudication table on every call so repeated
+        # invocations (loads()/parse_assertion() followed by an explicit
+        # get_identity()) stay idempotent.  The returned ava keeps the
+        # historical accumulation semantics; the table carries the full
+        # merged and adjudicated view with source-IdP annotation.
+        merge_table = AttributeMergeTable()
+        self.attribute_merge_table = merge_table
         for _assertion in self.assertions:
             if _assertion.advice:
                 if _assertion.advice.assertion:
@@ -668,12 +700,12 @@ class AuthnResponse(StatusResponse):
                                     n=n_attr_statements
                                 )
                                 raise ValueError(msg)
-                            ava.update(self.read_attribute_statement(tmp_assertion.attribute_statement[0]))
+                            ava.update(self.read_attribute_statement(tmp_assertion.attribute_statement[0], merge_table))
             if _assertion.attribute_statement:
                 logger.debug("Assertion contains %s attribute statement(s)", (len(self.assertion.attribute_statement)))
                 for _attr_statem in _assertion.attribute_statement:
                     logger.debug(f"Attribute Statement: {_attr_statem}")
-                    ava.update(self.read_attribute_statement(_attr_statem))
+                    ava.update(self.read_attribute_statement(_attr_statem, merge_table))
             if not ava:
                 logger.debug("Assertion contains no attribute statements")
         return ava

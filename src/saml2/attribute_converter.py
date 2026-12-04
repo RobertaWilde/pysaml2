@@ -9,8 +9,11 @@ import sys
 from saml2 import NAMESPACE
 from saml2 import ExtensionElement
 from saml2 import SAMLError
+from saml2 import attribute_merge
 from saml2 import extension_elements_to_elements
 from saml2 import saml
+from saml2.attribute_merge import AttributeMergeTable
+from saml2.attribute_merge import AttributeOccurrence
 from saml2.s_utils import do_ava
 from saml2.s_utils import factory
 from saml2.saml import NAME_FORMAT_UNSPECIFIED
@@ -18,6 +21,44 @@ from saml2.saml import NAMEID_FORMAT_PERSISTENT
 
 
 logger = logging.getLogger(__name__)
+
+# Public merge/adjudication API re-exported through the converter module so
+# callers can import the whole attribute-mapping surface from one place.
+AttributeMergeRow = attribute_merge.AttributeMergeRow
+ValueRecord = attribute_merge.ValueRecord
+Verdict = attribute_merge.Verdict
+Decision = attribute_merge.Decision
+ValueType = attribute_merge.ValueType
+adjudicate = attribute_merge.adjudicate
+canonical_name = attribute_merge.canonical_name
+classify_value = attribute_merge.classify_value
+merge_occurrences = attribute_merge.merge_occurrences
+merge_values = attribute_merge.merge_values
+merge_attribute_values = attribute_merge.merge_values
+
+
+XSI_TYPE_ATTRIBUTE = "{http://www.w3.org/2001/XMLSchema-instance}type"
+
+
+def _attribute_value_xml_types(attribute):
+    """Extract the declared ``xsi:type`` local name of each AttributeValue.
+
+    The order matches ``attribute.attribute_value`` (not necessarily the
+    expanded converted value list for extension elements).
+    """
+    xml_types = []
+    for value in getattr(attribute, "attribute_value", None) or []:
+        declared = None
+        ext_att = getattr(value, "extension_attributes", None) or {}
+        raw_type = (
+            ext_att.get(XSI_TYPE_ATTRIBUTE)
+            or ext_att.get("xsi:type")
+            or ext_att.get("type")
+        )
+        if raw_type:
+            declared = str(raw_type).strip().split(":")[-1] or None
+        xml_types.append(declared)
+    return xml_types
 
 
 class UnknownNameFormat(SAMLError):
@@ -105,26 +146,45 @@ def _find_maps_in_module(module):
             yield item
 
 
-def to_local(acs, statement, allow_unknown_attributes=False):
+def to_local(acs, statement, allow_unknown_attributes=False, **merge_kwargs):
     """Replaces the attribute names in a attribute value assertion with the
     equivalent name from a local name format.
 
     :param acs: List of Attribute Converters
     :param statement: The Attribute Statement
     :param allow_unknown_attributes: If unknown attributes are allowed
+    :param merge_kwargs: Forwarded to :func:`list_to_local` (``source_idp``,
+        ``merge_table``/``table``)
     :return: A key,values dictionary
     """
-    return list_to_local(acs, statement.attribute, allow_unknown_attributes)
+    return list_to_local(
+        acs, statement.attribute, allow_unknown_attributes, **merge_kwargs
+    )
 
 
-def list_to_local(acs, attrlist, allow_unknown_attributes=False):
+def list_to_local(
+    acs,
+    attrlist,
+    allow_unknown_attributes=False,
+    source_idp=None,
+    merge_table=None,
+    table=None,
+):
     """Replaces the attribute names in a attribute value assertion with the
     equivalent name from a local name format.
 
     :param acs: List of Attribute Converters
     :param attrlist: List of Attributes
     :param allow_unknown_attributes: If unknown attributes are allowed
-    :return: A key,values dictionary
+    :param source_idp: Entity id of the IdP that issued the assertion, used
+        to annotate conflict sources in the merge table
+    :param merge_table: Optional :class:`~saml2.attribute_merge.AttributeMergeTable`
+        to collect the merge/adjudication rows into.  When omitted a private
+        table is built and discarded after the resolved ``ava`` is produced.
+    :param table: Alias for ``merge_table``
+    :return: A key,values dictionary containing the adjudicated value lists.
+        The return shape is identical to the historical ``ava`` mapping and
+        remains compatible with existing callers.
     """
     if not acs:
         acs = [AttributeConverter()]
@@ -132,8 +192,12 @@ def list_to_local(acs, attrlist, allow_unknown_attributes=False):
     else:
         acsd = {a.name_format: a for a in acs}
 
-    ava = {}
-    for attr in attrlist:
+    if merge_table is None:
+        merge_table = table
+    if merge_table is None:
+        merge_table = AttributeMergeTable(source_idp=source_idp)
+
+    for index, attr in enumerate(attrlist):
         try:
             _func = acsd[attr.name_format].ava_from
         except KeyError:
@@ -154,12 +218,74 @@ def list_to_local(acs, attrlist, allow_unknown_attributes=False):
         except AttributeError:
             continue
 
-        try:
-            ava[key].extend(val)
-        except KeyError:
-            ava[key] = val
+        merge_table.add_occurrence(
+            AttributeOccurrence(
+                key,
+                val,
+                raw_name=getattr(attr, "name", None),
+                friendly_name=getattr(attr, "friendly_name", None),
+                name_format=getattr(attr, "name_format", None),
+                source_idp=source_idp,
+                occurrence=index,
+                xml_types=_attribute_value_xml_types(attr),
+            )
+        )
 
-    return ava
+    return merge_table.to_ava()
+
+
+def build_attribute_merge_table(
+    acs, attrlist, allow_unknown_attributes=False, source_idp=None
+):
+    """Convert an attribute list and return the full merge/adjudication table.
+
+    The returned :class:`~saml2.attribute_merge.AttributeMergeTable` has one
+    row per canonical local attribute name with the
+    ``name - values - source IdP - verdict`` structure and a unique verdict
+    per attribute.
+    """
+    merge_table = AttributeMergeTable(source_idp=source_idp)
+    list_to_local(
+        acs,
+        attrlist,
+        allow_unknown_attributes,
+        source_idp=source_idp,
+        merge_table=merge_table,
+    )
+    return merge_table
+
+
+def list_to_local_with_table(
+    acs, attrlist, allow_unknown_attributes=False, source_idp=None
+):
+    """Like :func:`list_to_local` but also returns the merge table.
+
+    :return: ``(ava, merge_table)`` where ``ava`` is the compatible
+        adjudicated key,values dictionary and ``merge_table`` is the
+        :class:`~saml2.attribute_merge.AttributeMergeTable` with full
+        provenance and adjudication results.
+    """
+    merge_table = AttributeMergeTable(source_idp=source_idp)
+    ava = list_to_local(
+        acs,
+        attrlist,
+        allow_unknown_attributes,
+        source_idp=source_idp,
+        merge_table=merge_table,
+    )
+    return ava, merge_table
+
+
+def to_local_with_table(
+    acs, statement, allow_unknown_attributes=False, source_idp=None
+):
+    """Like :func:`to_local` but also returns the merge table.
+
+    :return: ``(ava, merge_table)``
+    """
+    return list_to_local_with_table(
+        acs, statement.attribute, allow_unknown_attributes, source_idp
+    )
 
 
 def from_local(acs, ava, name_format):

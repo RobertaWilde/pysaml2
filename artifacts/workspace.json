@@ -1,0 +1,17 @@
+{
+  "root": "/home/dev/feedback/uid68093",
+  "B": "/home/dev/feedback/uid68093",
+  "sha": "fba8d6f4f7471cae686eab622b895552fd1b6709",
+  "wslDistro": "Ubuntu-26.04",
+  "source": {
+    "owner": "IdentityPython",
+    "repo": "pysaml2",
+    "sha": "fba8d6f4f7471cae686eab622b895552fd1b6709"
+  },
+  "fork": {
+    "owner": "RobertaWilde",
+    "repo": "pysaml2",
+    "cloneUrl": "https://github.com/RobertaWilde/pysaml2.git"
+  },
+  "at": "2026-12-04T17:25:25.978Z"
+}

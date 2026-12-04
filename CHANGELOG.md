@@ -1,6 +1,17 @@
 # Changelog
 
 
+## Unreleased
+
+- Add deterministic merge rules and type-conflict adjudication for repeated
+  SAML attribute names via the new `saml2.attribute_merge` module. The
+  `AttributeMergeTable` provides the
+  `attribute name - value list - source IdP - adjudication result` structure
+  with per-value conflict-source provenance and exactly one verdict per
+  attribute; `to_local`/`list_to_local` keep their existing interface and now
+  return the adjudicated value lists, while `AuthnResponse.attribute_merge_table`
+  exposes the table with the issuing IdP annotated.
+
 ## v7.5.5 (2026-09-17)
 
 - Resolve CVE-2026-26007 by migrating to the from pyOpenSSL to the cryptography APIs
